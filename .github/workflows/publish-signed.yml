@@ -1,0 +1,68 @@
+name: Publish verified signed VKUSOLOG APK
+on:
+  push:
+    branches: ['release-staging/v*']
+permissions:
+  contents: write
+concurrency:
+  group: vkusolog-release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    if: github.repository == '2fty/VKUSOLOG-Releases'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: ''
+      - name: Reassemble and verify signed APK
+        id: artifact
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          TAG="${GITHUB_REF_NAME#release-staging/}"
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          VERSION="${TAG#v}"
+          [[ "$(cat payload/VERSION)" == "$VERSION" ]]
+          mapfile -t parts < payload/PARTS.txt
+          (( ${#parts[@]} > 0 ))
+          for p in "${parts[@]}"; do [[ "$p" =~ ^part-[0-9]{3}$ && -f "payload/$p" ]]; done
+          mkdir -p dist
+          APK="dist/VKUSOLOG-$VERSION.apk"
+          for p in "${parts[@]}"; do cat "payload/$p"; done > "$APK"
+          EXPECTED="$(cat payload/SHA256.txt)"
+          [[ "$EXPECTED" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  %s\n' "$EXPECTED" "VKUSOLOG-$VERSION.apk" > dist/SHA256SUMS
+          (cd dist && sha256sum --strict -c SHA256SUMS)
+          sdkmanager 'build-tools;35.0.0'
+          TOOLS="$ANDROID_HOME/build-tools/35.0.0"
+          "$TOOLS/apksigner" verify --verbose --print-certs "$APK"
+          SHA_CERT="$("$TOOLS/apksigner" verify --print-certs "$APK" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | tr -d '\r\n')"
+          [[ "$SHA_CERT" == a944c205de58dd69fed9b0fd9519e011fff6049c9e5a165719451451d9087bd5 ]]
+          INFO="$("$TOOLS/aapt" dump badging "$APK" | head -1)"
+          [[ "$INFO" == *"name='app.vkusolog.android'"* && "$INFO" == *"versionName='$VERSION'"* ]]
+          CODE="$(cat payload/VERSION_CODE)"
+          [[ "$CODE" =~ ^[1-9][0-9]*$ && "$INFO" == *"versionCode='$CODE'"* ]]
+          "$TOOLS/zipalign" -c -P 16 4 "$APK"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "apk=$APK" >> "$GITHUB_OUTPUT"
+      - name: Create and publish verified release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.artifact.outputs.tag }}
+          APK: ${{ steps.artifact.outputs.apk }}
+        run: |
+          set -Eeuo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo 'Release already exists; refusing to overwrite.'; exit 1
+          fi
+          gh release create "$TAG" "$APK" dist/SHA256SUMS --repo "$GITHUB_REPOSITORY" --target main --title "ВКУСОЛОГ ${TAG#v}" --notes-file payload/RELEASE_NOTES.md --draft
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,assets,tagName
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,assets,tagName,url
