@@ -57,7 +57,8 @@ class View:
     def nodes(self):
         for i in range(3):
             try:
-                self.sh("uiautomator","dump","/sdcard/qa016-window.xml",timeout=15)
+                self.sh("rm","-f","/sdcard/qa016-window.xml")
+                self.sh("uiautomator","dump","/sdcard/qa016-window.xml",timeout=20)
                 src=self.sh("cat","/sdcard/qa016-window.xml")
                 return list(ET.fromstring(src.strip()).iter("node"))
             except (subprocess.SubprocessError, ET.ParseError):
@@ -95,7 +96,36 @@ class View:
         shown=[(n.get("text") or n.get("content-desc"))[:72] for n in nodes if n.get("text") or n.get("content-desc")]
         raise RuntimeError(f"Could not find {value!r} in the test UI. Last visible labels: {shown[:60]}")
     def tap(self,value,**kwargs): return self.target(value,click=True,**kwargs)
-    def launch(self): self.sh("am","start","-W","-n",f"{PKG}/app.vkusolog.MainActivity")
+    def launch(self):
+        component = f"{PKG}/app.vkusolog.MainActivity"
+        home = self.sh("cmd","package","resolve-activity","--brief","--user","0","-a","android.intent.action.MAIN","-c","android.intent.category.HOME").strip().splitlines()[-1].split("/")[0]
+        known_launcher = home in {"com.android.launcher3", "com.google.android.apps.nexuslauncher"}
+        if known_launcher:
+            self.sh("am","force-stop","--user","0",home)
+        last = ""
+        for attempt in range(2):
+            started = self.sh("am","start","-W","-n",component,timeout=100)
+            print(started,flush=True)
+            expect(re.search(r"^Status:\s*ok\s*$",started,re.M),f"Activity start failed: {started}")
+            deadline = time.monotonic()+80
+            retry_launcher = False
+            while time.monotonic()<deadline:
+                windows = self.sh("dumpsys","window","windows")
+                focus = next((x.strip() for x in windows.splitlines() if "mCurrentFocus=" in x), "")
+                activities = self.sh("dumpsys","activity","activities")
+                resumed = [x.strip() for x in activities.splitlines() if "ResumedActivity" in x]
+                last = f"{focus} ; {resumed}"
+                if "Not Responding" in focus and PKG in focus:
+                    raise RuntimeError(f"Vkusolog ANR: {last}")
+                if component in focus and any(component in x for x in resumed):
+                    return
+                if attempt==0 and known_launcher and "Not Responding" in focus and home in focus:
+                    self.sh("am","force-stop","--user","0",home)
+                    retry_launcher=True
+                    break
+                time.sleep(1.5)
+            if not retry_launcher: break
+        raise RuntimeError(f"Vkusolog did not acquire foreground after start; {last}")
     def select_file(self):
         nodes=self.nodes()
         if self.match(nodes,NAME,True) is None:
