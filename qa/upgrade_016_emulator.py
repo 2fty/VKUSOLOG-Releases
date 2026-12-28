@@ -110,15 +110,21 @@ class View:
             deadline = time.monotonic()+80
             retry_launcher = False
             while time.monotonic()<deadline:
-                windows = self.sh("dumpsys","window","windows")
+                windows = self.sh("dumpsys","window")
                 focus = next((x.strip() for x in windows.splitlines() if "mCurrentFocus=" in x), "")
                 activities = self.sh("dumpsys","activity","activities")
                 resumed = [x.strip() for x in activities.splitlines() if "ResumedActivity" in x]
                 last = f"{focus} ; {resumed}"
                 if "Not Responding" in focus and PKG in focus:
                     raise RuntimeError(f"Vkusolog ANR: {last}")
-                if component in focus and any(component in x for x in resumed):
-                    return
+                if any(component in x for x in resumed):
+                    # Some Android builds omit mCurrentFocus. Require actual target UI nodes instead.
+                    try:
+                        ui = self.nodes()
+                        if any(n.get("package")==PKG for n in ui):
+                            return
+                    except (subprocess.SubprocessError, ET.ParseError):
+                        pass
                 if attempt==0 and known_launcher and "Not Responding" in focus and home in focus:
                     self.sh("am","force-stop","--user","0",home)
                     retry_launcher=True
